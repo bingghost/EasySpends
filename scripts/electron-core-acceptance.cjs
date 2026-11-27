@@ -130,6 +130,12 @@ function rendererActions(action, ...args) {
       return api.getDesktopNotificationStatus()
     case 'notificationSettings':
       return api.getNotificationSettings()
+    case 'addDueRule':
+      return Promise.all([api.getAccounts(), api.getCategories('expense')]).then(([accounts, categories]) =>
+        api.saveRecurringRule({ name: '验收恢复待处理规则', type: 'expense', amount: 9.87, accountId: accounts[0].id,
+          categoryId: categories[0].id, dayOfMonth: Number(args[0].slice(-2)), nextRunOn: args[0], isEnabled: true }))
+    case 'removeDueRule':
+      return api.deleteRecurringRule(args[0])
     case 'snapshot': {
       const [names, month] = args
       return Promise.all([
@@ -496,6 +502,7 @@ async function runElectron(phase, directory) {
           return 'native-limitation-with-visible-feedback'
         })
 
+        const dueRule = await ui.evaluate('addDueRule', today)
         await ui.nav('设置')
         await ui.click('一键备份', '.settings-actions')
         await ui.text('.settings-message.success', '加密备份已保存')
@@ -505,6 +512,7 @@ async function runElectron(phase, directory) {
         assert.deepEqual(readFileSync(backupPath).subarray(0, magic.length), magic)
         assert.deepEqual(dialogCalls, ['save'])
         log('ui', { step: 'backup', file: 'core-synthetic.esb', bytes, encryptedContainer: true })
+        await ui.evaluate('removeDueRule', dueRule.id)
 
         await ui.transaction('支出', '1.25', '合成备份后支出')
         await ui.budget('28.00')
@@ -523,7 +531,7 @@ async function runElectron(phase, directory) {
         await ui.text('.budget-row.exceeded', '已超支')
         assert.deepEqual(await ui.reconcile('changed'), changed)
         log('ui', { step: 'tray-reopen', hiddenAfterClose: true, reopenedSameWindow: true, ledgerRetained: true })
-        writeFileSync(fixturePath, JSON.stringify({ today, saved, changed, nativeOutcome }))
+        writeFileSync(fixturePath, JSON.stringify({ today, saved, changed, nativeOutcome, dueRuleId: dueRule.id }))
       }
 
       if (phase === 'restore') {
@@ -536,6 +544,10 @@ async function runElectron(phase, directory) {
         assert.equal(window.webContents.id, contentsId)
         assert.equal(window.isVisible(), true)
         assert.deepEqual(dialogCalls, ['open', 'confirm'])
+        const restored = await ui.reconcile('restored')
+        assert.ok(restored.rules.some(([name, date, wasRun]) =>
+          name === '验收恢复待处理规则' && date === today && !wasRun), '恢复操作应保留备份中尚未执行的周期规则')
+        await ui.evaluate('removeDueRule', fixture.dueRuleId)
         assert.deepEqual(await ui.reconcile('restored'), fixture.saved, '恢复后的账本、预算、流水、周期和通知')
         await ui.nav('收支明细')
         await ui.text('.ledger-stat-row', '4 条流水')

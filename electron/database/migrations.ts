@@ -294,6 +294,11 @@ export function runMigrations(database: Database.Database) {
   const migrate = database.transaction(() => {
     ensureMigrationTable(database)
 
+    const newest = database.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get() as number | null
+    if (newest !== null && newest > migrations.at(-1)!.version) {
+      throw new Error('数据库版本高于当前应用，请升级 EasySpends 后再打开或恢复')
+    }
+
     const hasMigrations = Boolean(database.prepare('SELECT 1 FROM schema_migrations LIMIT 1').get())
     const existingLedgerTables = ['accounts', 'categories', 'transactions'].filter((name) => hasTable(database, name))
     const isNewLedger = !hasMigrations && existingLedgerTables.length === 0

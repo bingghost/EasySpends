@@ -141,14 +141,14 @@ function runRecurringDue(includeFailed = true, ruleId?: number) {
   return results
 }
 
-function startRecurringScheduler() {
+function startRecurringScheduler(runImmediately = true) {
   const check = () => {
     try { runRecurringDue(false) } catch (error) {
       console.error('周期记账执行失败', error)
       mainWindow?.webContents.send('recurring:changed', '周期记账检查失败，请手动重试。')
     }
   }
-  check()
+  if (runImmediately) check()
   recurringTimer = setInterval(check, 60 * 1000)
 }
 
@@ -253,7 +253,8 @@ function registerIpcHandlers() {
         if (recurringTimer) clearInterval(recurringTimer)
         recurringTimer = undefined
         initializeFinanceService()
-        startRecurringScheduler()
+        // Let the restored snapshot reach the renderer before the next scheduled run.
+        startRecurringScheduler(false)
       }
     }
   })

@@ -235,6 +235,13 @@ function runRoundTrip() {
     const mismatchedPath = join(root, 'mismatched.esb')
     wrongKeyService.createBackup(mismatchedPath)
     assert.throws(() => wrongKeyService.restoreBackup(mismatchedPath), /not a database/i)
+    const futurePath = join(root, 'future-version.esb')
+    const futureVersion = migrationVersions(database).at(-1) + 1
+    database.prepare('INSERT INTO schema_migrations (version, name, checksum) VALUES (?, ?, ?)').run(futureVersion, 'future-fixture', 'future-fixture')
+    service.createBackup(futurePath)
+    database.prepare('DELETE FROM schema_migrations WHERE version = ?').run(futureVersion)
+    assert.throws(() => service.restoreBackup(futurePath), /数据库版本高于当前应用/)
+    assert.equal(database.open, true)
     assert.deepEqual(snapshot(database), beforeFailures)
     assert.equal(readdirSync(profile).some((name) => name.startsWith('easyspends-pre-restore-')), false)
     insert.run(6603, account, expense)

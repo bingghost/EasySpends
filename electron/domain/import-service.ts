@@ -41,8 +41,12 @@ function parseCsv(content: string) {
 
 function findColumn(headers: string[], candidates: string[]) {
   const normalizedHeaders = headers.map(normalize)
-  const index = candidates.map(normalize).map((candidate) => normalizedHeaders.findIndex((header) => header.includes(candidate))).find((value) => value >= 0)
-  return index ?? -1
+  const names = candidates.map(normalize)
+  for (const name of names) {
+    const index = normalizedHeaders.indexOf(name)
+    if (index >= 0) return index
+  }
+  return names.map((name) => normalizedHeaders.findIndex((header) => header.includes(name))).find((index) => index >= 0) ?? -1
 }
 
 function parseDate(value: string) {
@@ -56,25 +60,23 @@ function parseDate(value: string) {
   return Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== result ? null : result
 }
 
-function cleanAmount(value: string) {
-  return value.replace(/[¥￥,\s]/g, '').replace(/^\((.*)\)$/, '-$1')
-}
-
 function parseAmount(value: string) {
-  const cleaned = cleanAmount(value)
-  if (!/^[+-]?(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(cleaned)) return null
-  const cents = Math.round(Math.abs(Number(cleaned)) * 100)
-  return Number.isSafeInteger(cents) && cents > 0 ? cents : null
+  const text = value.trim()
+  const parenthesized = text.startsWith('(') && text.endsWith(')')
+  const number = (parenthesized ? text.slice(1, -1).trim() : text).replace(/^([+-]?)\s*[¥￥]\s*/, '$1')
+  const match = /^([+-]?)(\d+|\d{1,3}(?:,\d{3})+)?(?:\.(\d{0,2}))?$/.exec(number)
+  if (!match || (parenthesized && match[1])) return null
+  const cents = Number((match[2] ?? '').replaceAll(',', '')) * 100 + Number((match[3] ?? '').padEnd(2, '0'))
+  if (!Number.isSafeInteger(cents) || cents === 0) return null
+  return parenthesized || match[1] === '-' ? -cents : cents
 }
 
-function inferType(typeValue: string, amountValue: string, allowAmountFallback: boolean): TransactionType | null {
+function inferType(typeValue: string, signedCents: number | null, allowAmountFallback: boolean): TransactionType | null {
   const type = typeValue.toLowerCase()
-  if (/收入|收款|入账|转入|退款|income|credit|refund/.test(type)) return 'income'
-  if (/支出|付款|消费|转出|expense|debit|payment/.test(type)) return 'expense'
-  if (!allowAmountFallback) return null
-  const numeric = Number(cleanAmount(amountValue))
-  if (Number.isFinite(numeric) && numeric !== 0) return numeric > 0 ? 'income' : 'expense'
-  return null
+  if (/^(收入|收款|入账|转入|退款|income|credit|refund)$/.test(type)) return 'income'
+  if (/^(支出|付款|消费|转出|expense|debit|payment)$/.test(type)) return 'expense'
+  if (type || !allowAmountFallback || signedCents === null) return null
+  return signedCents > 0 ? 'income' : 'expense'
 }
 
 function digest(row: string[]) {
@@ -128,13 +130,15 @@ export class ImportService {
       const rawDate = findValue(row, dateIndex)
       const rawAmount = findValue(row, amountIndex)
       const rawType = findValue(row, typeIndex)
-      const type = inferType(rawType, rawAmount, !platform || typeIndex < 0)
-      const amountCents = parseAmount(rawAmount)
+      const signedCents = parseAmount(rawAmount)
+      const amountCents = signedCents === null ? null : Math.abs(signedCents)
+      const type = inferType(rawType, signedCents, !platform)
       const occurredAt = parseDate(rawDate)
       const externalKey = findValue(row, keyIndex) || digest(row)
       const categoryName = findValue(row, categoryIndex)
       let errorMessage: string | null = null
-      if (!occurredAt) errorMessage = '日期格式无法识别'
+      if (row.slice(headers.length).some((cell) => cell.trim())) errorMessage = '账单列数超过表头，请检查金额等含逗号的字段是否使用引号'
+      else if (!occurredAt) errorMessage = '日期格式无法识别'
       else if (!amountCents) errorMessage = '金额必须是非零数字，最多两位小数'
       else if (!type) errorMessage = '无法判断收入或支出类型'
       const namedCategory = type && categoryName ? this.categories.findByName(categoryName, type) : undefined

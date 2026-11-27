@@ -59,6 +59,32 @@ try {
     if (error) assert.match(preview.rows.find((row) => row.status === 'invalid').error_message, error)
   }
   assert.match(imports.preview({ ...csv, defaultExpenseCategoryId: income.id }).rows[0].error_message, /同类分类/)
+  const edgeCases = imports.preview({
+    ...csv,
+    content: `update,date,amount,type,id
+not-a-date,${month}-05,"12,34",expense,malformed-group
+not-a-date,${month}-05,5,unknown,unknown-direction
+not-a-date,${month}-05,"¥1,234.56",expense,valid-group
+not-a-date,${month}-05,(1.25),,signed-fallback
+not-a-date,${month}-05,90071992547409.82,income,safe-cents`
+  })
+  assert.deepEqual(edgeCases.rows.map(({ status, amount_cents, type }) => [status, amount_cents, type]), [
+    ['invalid', 0, 'expense'],
+    ['invalid', 500, 'expense'],
+    ['ready', 123456, 'expense'],
+    ['ready', 125, 'expense'],
+    ['ready', 9007199254740982, 'income']
+  ])
+  const missingDirection = imports.preview({
+    ...wechat,
+    content: `交易时间,金额,交易单号\n${month}-05,10,missing-direction`
+  })
+  assert.match(missingDirection.rows[0].error_message, /无法判断收入或支出/)
+  const unquotedAmount = imports.preview({
+    ...csv,
+    content: `date,amount,note\n${month}-05,1,234,unquoted-amount`
+  })
+  assert.match(unquotedAmount.rows[0].error_message, /列数超过表头/)
   assert.deepEqual(imports.listHistory(), [])
   assert.deepEqual(records(), [])
   assert.deepEqual(ledger(), [manual])
