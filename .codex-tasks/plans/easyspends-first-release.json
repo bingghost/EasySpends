@@ -1,0 +1,164 @@
+{
+  "version": 1,
+  "plan": {
+    "id": "easyspends-first-release",
+    "title": "EasySpends macOS 本地可用首版",
+    "defaults": {
+      "instructions": "交付一台 Mac 上能安装、能日常记账、能安全恢复数据的本地版，验收架构为当前 Mac 原生架构。现有账户、分类、收支、转账、预算、分析、账单导入、提醒和本机恢复都纳入验收。退款、拆分、复式记账迁移、跨 Mac 密钥迁移、外部同步、通用字段映射和对外签名公证留待下一版。任何验证使用独立临时 Electron 用户目录和合成账单，禁止操作真实账本、生产备份和真实账号。保留用户已有改动，子任务不提交、不推送。新增自动回归走生产入口，并接入本步 checks 列出的命令。现有手写 SQL 冒烟只能作为补充证据。macOS 会终止工作区沙箱内的 GUI Electron 进程。对此，把真实桌面、钥匙串、安装包等验收放在本步 checks 的宿主进程执行。子任务完成实现和检查脚本、补齐可在沙箱验证的证据后，将待宿主检查的项目写为待执行并返回 completed 供运行器执行检查。只有宿主检查退出 0 后本步才算通过，不能把模拟或仅写出脚本算作通过。每步在 docs/first-release-acceptance.md 记录实际命令、退出结果、关键预期和实测、产物位置及阻塞。宿主检查须输出这些证据供核验；不写密钥、真实交易或账户数据。失败先定位并修复本步范围内的问题；真实宿主环境、系统权限或外部资源缺失时记录缺口。后续步不得替前一步降低验收条件。"
+    }
+  },
+  "tasks": [
+    {
+      "id": "g01-baseline",
+      "title": "跑通首版开发与回归基线",
+      "objective": "在当前 Mac 建立可复现的构建和测试基线，定位并处理会阻止后续验证的构建、依赖和本地 SQLite ABI 问题。",
+      "context": ["AGENTS.md", "README.md", "package.json", "docs/ai-development-workflow.md", "electron/database/connection.ts"],
+      "acceptance": [
+        "记录 macOS、CPU 架构、Node、pnpm 和 Electron 版本，类型检查、生产构建和六个现有 smoke 全部通过。",
+        "用合成数据和临时用户目录验证生产 Electron 入口能启动，主进程能加载 SQLite 原生模块，renderer 能从 IPC 读到新库默认数据。",
+        "交付验收报告的首个条目，记录实际执行命令和结果。"
+      ],
+      "artifacts": ["docs/first-release-acceptance.md"],
+      "checks": [
+        {"argv": ["pnpm", "exec", "tsc", "--noEmit"]},
+        {"argv": ["pnpm", "build"]},
+        {"argv": ["pnpm", "test:db"]},
+        {"argv": ["pnpm", "test:accounts"]},
+        {"argv": ["pnpm", "test:ledger"]},
+        {"argv": ["pnpm", "test:analytics"]},
+        {"argv": ["pnpm", "test:automation"]},
+        {"argv": ["pnpm", "test:security"]}
+      ]
+    },
+    {
+      "id": "g02-data-recovery",
+      "title": "验收旧库升级、加密和同机恢复",
+      "objective": "用生产数据库与备份服务跑真实迁移和恢复，修复首版可能造成账本损坏或丢失的问题。",
+      "depends_on": ["g01-baseline"],
+      "context": ["electron/database/connection.ts", "electron/database/migrations.ts", "electron/security/key-manager.ts", "electron/services/backup-service.ts", "scripts/security-smoke.cjs"],
+      "acceptance": [
+        "生产入口可初始化新加密库，并将代表性的旧明文库升级。升级前后的金额、分类、账户关系及行数一致，保护副本存在，重复启动幂等且 SQLite 完整性检查通过。",
+        "真实备份服务生成备份后，在同机测试配置下恢复并重启，恢复后的记录与源快照一致。损坏包或错误密钥被拒绝，失败后原账本仍可读写，恢复成功时也可找到恢复前保护副本。",
+        "补充自动回归覆盖实际服务，将真实 Electron safeStorage 同机备份恢复场景接入 test:security。若用替代密钥实现验证错误密钥等分支，分别记录证据。"
+      ],
+      "checks": [
+        {"argv": ["pnpm", "exec", "tsc", "--noEmit"]},
+        {"argv": ["pnpm", "build"]},
+        {"argv": ["pnpm", "test:db"]},
+        {"argv": ["pnpm", "test:security"]}
+      ]
+    },
+    {
+      "id": "g03-edit-transactions",
+      "title": "让手工录错的收支可以直接更正",
+      "objective": "在流水页提供手工收入与支出的编辑入口，让金额、日期、账户、分类和备注可以更正，并复用主进程业务校验。",
+      "depends_on": ["g02-data-recovery"],
+      "context": ["src/App.tsx", "src/features/transactions.tsx", "src/features/new-transaction.tsx", "electron/ipc/register-finance-handlers.ts", "electron/domain/finance-service.ts", "electron/database/repositories/transactions-repository.ts"],
+      "acceptance": [
+        "从流水打开已有手工记录时正确回填，保存更新同一条记录，取消或提交无效数据不会写入。导入、自动记账和转账记录继续走各自的入口与规则。",
+        "更正金额、账户、日期或分类后，余额、对应期间收支和预算刷新正确，退出并重启后仍保留新值。",
+        "通过生产服务回归有效更新、无效更新及汇总变动，并通过 test:ledger 中的真实 Electron 检查走通一次编辑界面。"
+      ],
+      "checks": [
+        {"argv": ["pnpm", "exec", "tsc", "--noEmit"]},
+        {"argv": ["pnpm", "build"]},
+        {"argv": ["pnpm", "test:ledger"]},
+        {"argv": ["pnpm", "test:accounts"]},
+        {"argv": ["pnpm", "test:analytics"]}
+      ]
+    },
+    {
+      "id": "g04-import-recovery",
+      "title": "让账单可预览、可重试、可撤销",
+      "objective": "验证已有三种账单入口，为误导入提供有确认提示的整批撤销，确保失败、重试和撤销后账本一致。",
+      "depends_on": ["g03-edit-transactions"],
+      "context": ["src/features/automation.tsx", "electron/domain/import-service.ts", "electron/database/repositories/imports-repository.ts", "electron/database/migrations.ts", "scripts/automation-smoke.cjs"],
+      "acceptance": [
+        "通用 CSV、微信和支付宝合成样本都能从实际导入入口预览和确认。预览与取消不写入，非法行能解释，重复提交无重复入账，模拟中途失败不会留下半批流水或占用去重键。",
+        "可从历史中撤销指定批次，确认页显示范围。撤销只影响该批次创建的记录和相应去重索引，批次历史可追溯。反复撤销安全，其他批次和手工记录不受影响，撤销后可重新导入。",
+        "自动回归走生产导入及撤销服务，覆盖格式样本、失败、重试和撤销，并核对余额及预算。"
+      ],
+      "checks": [
+        {"argv": ["pnpm", "exec", "tsc", "--noEmit"]},
+        {"argv": ["pnpm", "build"]},
+        {"argv": ["pnpm", "test:db"]},
+        {"argv": ["pnpm", "test:automation"]},
+        {"argv": ["pnpm", "test:analytics"]}
+      ]
+    },
+    {
+      "id": "g05-recurring",
+      "title": "让周期记账可预期并可从失败中恢复",
+      "objective": "验证月度规则、到期补跑及通知。修复可能导致漏记、重复记账或静默失败的首版问题，并把最近运行结果及重试入口接到自动化页。",
+      "depends_on": ["g04-import-recovery"],
+      "context": ["electron/domain/recurring-service.ts", "electron/domain/notification-service.ts", "electron/main.ts", "src/features/automation.tsx", "scripts/automation-smoke.cjs"],
+      "acceptance": [
+        "生产调度回归覆盖短月月底、停用、重启后到期补跑，以及同时触发或重复点击。报告和帮助文档明确补跑规则，每个应执行周期最多记一笔。",
+        "模拟执行失败后，应用显示最近运行结果并可重试。成功的流水与下次运行时间保持一致，重试成功后不产生重复通知；通知不可用时也不丢流水。",
+        "在 test:automation 添加真实 Electron 检查，用临时配置验证托盘隐藏后调度仍运行、重新打开能看到结果，避免改动用户实际登录项。"
+      ],
+      "checks": [
+        {"argv": ["pnpm", "exec", "tsc", "--noEmit"]},
+        {"argv": ["pnpm", "build"]},
+        {"argv": ["pnpm", "test:automation"]}
+      ]
+    },
+    {
+      "id": "g06-core-acceptance",
+      "title": "从界面走完日常使用并对账",
+      "objective": "用一份固定的虚拟账本，从生产 renderer 经 preload 到主进程完成日常闭环，修复阻塞使用的缺陷。",
+      "depends_on": ["g05-recurring"],
+      "context": ["src/App.tsx", "electron/preload.ts", "electron/main.ts", "scripts/ledger-smoke.cjs", "scripts/analytics-budget-smoke.cjs"],
+      "acceptance": [
+        "在隔离的空账本创建账户与分类、手工记账并更正、转账、导入及撤销、触发周期记账、调整预算、备份及恢复。预先写下期待的余额、收支、预算和净资产，以分为单位与实测逐项一致。",
+        "实际验证首次打开、重启保留数据、托盘重开、桌面通知或其权限状态的可见反馈，以及同机恢复后的界面刷新。系统权限或桌面能力缺失时记录受影响项目，不能以模拟通过替代。",
+        "实现 scripts/electron-core-acceptance.cjs 供宿主检查执行，产出可复跑的步骤、预期值、实测值和 UI 运行日志，只用合成数据。六项冒烟、类型检查和构建全部通过。"
+      ],
+      "checks": [
+        {"argv": ["pnpm", "exec", "tsc", "--noEmit"]},
+        {"argv": ["pnpm", "build"]},
+        {"argv": ["pnpm", "test:db"]},
+        {"argv": ["pnpm", "test:accounts"]},
+        {"argv": ["pnpm", "test:ledger"]},
+        {"argv": ["pnpm", "test:analytics"]},
+        {"argv": ["pnpm", "test:automation"]},
+        {"argv": ["pnpm", "test:security"]},
+        {"argv": ["node", "scripts/electron-core-acceptance.cjs"]}
+      ]
+    },
+    {
+      "id": "g07-user-guide",
+      "title": "写清从安装到备份恢复的使用步骤",
+      "objective": "保留 README 里用户已有的改动，写清安装、首次记账、账单导入、后台行为、数据位置与同机恢复。",
+      "depends_on": ["g06-core-acceptance"],
+      "context": ["README.md", "package.json", "src/features/automation.tsx", "src/features/settings.tsx", "electron/main.ts"],
+      "acceptance": [
+        "第一次使用的人能按文档找到安装包入口、创建账户、记第一笔、导入并撤销账单、理解补跑、备份和恢复。",
+        "命令、按钮、当前架构、适用范围、数据目录及跨 Mac 恢复限制对应实际验证结果。明确本地版签名和公证状态及取得正式分发包的前提。",
+        "按文档复核关键步骤和本地链接，记录结果。安装部分由打包任务在最终产物上复跑。"
+      ],
+      "artifacts": ["README.md", "docs/first-release-acceptance.md"],
+      "checks": [{"argv": ["git", "diff", "--check", "--", "README.md", "docs/first-release-acceptance.md"]}]
+    },
+    {
+      "id": "g08-macos-package",
+      "title": "打包 macOS 本地交付版并验收实际产物",
+      "objective": "生成并保留当前 Mac 原生架构的 DMG 和 ZIP，用产物里的应用验证安装、首次启动、写入、退出和重开，交付文件与验收报告。",
+      "depends_on": ["g07-user-guide"],
+      "context": ["package.json", "electron.vite.config.ts", "electron/main.ts", "resources/icon.png", "README.md"],
+      "acceptance": [
+        "按 pnpm dist:mac 在 macOS 打包，保留两个产物，核对 DMG 可验证和挂载、ZIP 可解包、应用版本和架构正确，实际报告签名与公证状态及 SHA-256。",
+        "在临时位置运行从 DMG 复制的应用，并验证 ZIP 解包的应用可启动。使用独立测试目录复跑安装指引，验证原生 SQLite、首笔收支、退出重启仍可读取，并验证已有临时账本能升级。保留命令和结果。",
+        "报告列出实际产物绝对路径、版本、架构、哈希、复测结果与任何限制。不修改现有安装、真实账本或系统安全设置。遇到本机权限或信任限制时记录具体阻塞。",
+        "实现 scripts/verify-macos-package.cjs 供宿主检查执行。脚本须核验本次打包结果并复跑产物中的应用，记录已验证的路径与哈希。验收报告中的首版必做项目全部通过。"
+      ],
+      "artifacts": ["docs/first-release-acceptance.md"],
+      "checks": [
+        {"argv": ["pnpm", "exec", "tsc", "--noEmit"]},
+        {"argv": ["git", "diff", "--check"]},
+        {"argv": ["pnpm", "dist:mac"]},
+        {"argv": ["node", "scripts/verify-macos-package.cjs"]}
+      ]
+    }
+  ]
+}

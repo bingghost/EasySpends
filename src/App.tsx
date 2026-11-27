@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useEffectEvent, useState } from 'react'
 import { BarChart3, CheckCircle2, FolderOpen, LayoutDashboard, Plus, ReceiptText, Repeat2, Settings2, ShieldCheck, Sparkles, Tags, Wallet, WalletCards } from 'lucide-react'
-import type { Account, AssetAnalytics, BudgetSummary, Category, CashflowChartData, ChartPeriod, DashboardData, ImportBatch, ImportResult, LedgerEntry, NotificationEvent, NotificationSettings, RecurringRule, BackgroundSettings, SecurityStatus, Transaction, TransactionType, Transfer } from '../electron/preload'
+import type { Account, AssetAnalytics, BudgetSummary, Category, CashflowChartData, ChartPeriod, DashboardData, ImportBatch, LedgerEntry, LedgerTransaction, NotificationEvent, NotificationSettings, RecurringRule, BackgroundSettings, SecurityStatus, Transaction, TransactionType, Transfer } from '../electron/preload'
 
 import { Overview } from './features/overview'
 import { TransactionsView } from './features/transactions'
@@ -13,7 +13,7 @@ import { BudgetsView, BudgetModal } from './features/budgets'
 import type { BudgetEditor } from './features/budgets'
 import { AutomationView } from './features/automation'
 import { SettingsView } from './features/settings'
-import { NewTransactionModal } from './features/new-transaction'
+import { TransactionModal } from './features/new-transaction'
 
 type ViewKey = 'overview' | 'transactions' | 'accounts' | 'categories' | 'budgets' | 'insights' | 'automation' | 'settings'
 
@@ -46,7 +46,7 @@ function App() {
   const [securityStatus, setSecurityStatus] = useState<SecurityStatus | null>(null)
   const [categories, setCategories] = useState<Category[]>([])
   const [accounts, setAccounts] = useState<Account[]>([])
-  const [isTransactionModalOpen, setTransactionModalOpen] = useState(false)
+  const [transactionEditor, setTransactionEditor] = useState<{ transaction?: LedgerTransaction } | null>(null)
   const [isTransferModalOpen, setTransferModalOpen] = useState(false)
   const [categoryEditor, setCategoryEditor] = useState<CategoryEditor | null>(null)
   const [accountEditor, setAccountEditor] = useState<AccountEditor | null>(null)
@@ -55,6 +55,7 @@ function App() {
   const [showArchivedAccounts, setShowArchivedAccounts] = useState(false)
   const [isLoading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
+  const [recurringCheckError, setRecurringCheckError] = useState('')
 
   const refresh = async (includeArchived = showArchivedCategories) => {
     try {
@@ -103,10 +104,17 @@ function App() {
     void refresh(false)
   }, [])
 
-  const openNewTransaction = () => setTransactionModalOpen(true)
+  const onRecurringChanged = useEffectEvent((error?: string) => {
+    setRecurringCheckError(error ?? '')
+    void refresh()
+  })
+  useEffect(() => window.easySpends.onRecurringChanged(onRecurringChanged), [])
 
-  const handleCreated = async () => {
-    setTransactionModalOpen(false)
+  const openNewTransaction = () => setTransactionEditor({})
+  const openTransactionEditor = (transaction: LedgerTransaction) => setTransactionEditor({ transaction })
+
+  const handleTransactionSaved = async () => {
+    setTransactionEditor(null)
     await refresh()
   }
 
@@ -266,11 +274,13 @@ function App() {
     try { await window.easySpends.deleteRecurringRule(id); await refresh() } catch (error) { setLoadError(error instanceof Error ? error.message : '删除周期规则失败') }
   }
 
-  const handleRunRecurring = async () => {
-    try { const results = await window.easySpends.runRecurringDue(); if (results.length === 0) setLoadError('当前没有到期的周期记账规则'); await refresh() } catch (error) { setLoadError(error instanceof Error ? error.message : '执行周期记账失败') }
+  const handleRunRecurring = async (ruleId?: number) => {
+    const results = await window.easySpends.runRecurringDue(ruleId)
+    setRecurringCheckError('')
+    return results.length
   }
 
-  const handleImportCompleted = async (_result: ImportResult) => {
+  const handleImportChanged = async () => {
     await refresh()
   }
 
@@ -363,7 +373,7 @@ function App() {
         {activeView === 'overview' && dashboard ? (
           <Overview dashboard={dashboard} onNewTransaction={openNewTransaction} onViewTransactions={() => setActiveView('transactions')} />
         ) : activeView === 'transactions' ? (
-          <TransactionsView entries={ledgerEntries} chartData={chartData} chartPeriod={chartPeriod} onChartPeriodChange={handleChartPeriodChange} onNewTransaction={openNewTransaction} onNewTransfer={() => setTransferModalOpen(true)} onDelete={handleDeleteLedgerEntry} />
+          <TransactionsView entries={ledgerEntries} chartData={chartData} chartPeriod={chartPeriod} onChartPeriodChange={handleChartPeriodChange} onNewTransaction={openNewTransaction} onNewTransfer={() => setTransferModalOpen(true)} onEdit={openTransactionEditor} onDelete={handleDeleteLedgerEntry} />
         ) : activeView === 'budgets' ? (
           <BudgetsView
             summary={budgetSummary}
@@ -376,7 +386,7 @@ function App() {
         ) : activeView === 'insights' ? (
           <InsightsView analytics={assetAnalytics} />
         ) : activeView === 'automation' ? (
-          <AutomationView rules={recurringRules} importHistory={importHistory} notificationEvents={notificationEvents} notificationSettings={notificationSettings} accounts={accounts} categories={categories} onRecurringSaved={() => void handleRecurringSaved()} onRecurringDelete={(id) => void handleRecurringDelete(id)} onRunRecurring={() => void handleRunRecurring()} onImportCompleted={(result) => void handleImportCompleted(result)} onNotificationSettingsSaved={handleNotificationSettingsSaved} />
+          <AutomationView rules={recurringRules} recurringCheckError={recurringCheckError} importHistory={importHistory} notificationEvents={notificationEvents} notificationSettings={notificationSettings} accounts={accounts} categories={categories} onRecurringSaved={() => void handleRecurringSaved()} onRecurringDelete={(id) => void handleRecurringDelete(id)} onRunRecurring={handleRunRecurring} onImportChanged={handleImportChanged} onNotificationSettingsSaved={handleNotificationSettingsSaved} />
         ) : activeView === 'settings' ? (
           <SettingsView backgroundSettings={backgroundSettings} securityStatus={securityStatus} onBackgroundSaved={handleBackgroundSettingsSaved} onRestored={() => void handleBackupRestored()} />
         ) : activeView === 'accounts' ? (
@@ -408,8 +418,8 @@ function App() {
         )}
       </main>
 
-      {isTransactionModalOpen ? (
-        <NewTransactionModal categories={categories} accounts={accounts} onClose={() => setTransactionModalOpen(false)} onCreated={handleCreated} />
+      {transactionEditor ? (
+        <TransactionModal key={transactionEditor.transaction?.id ?? 'new'} transaction={transactionEditor.transaction} categories={categories} accounts={accounts} onClose={() => setTransactionEditor(null)} onSaved={handleTransactionSaved} />
       ) : null}
       {categoryEditor ? (
         <CategoryModal editor={categoryEditor} onClose={() => setCategoryEditor(null)} onSaved={refreshAfterCategoryChange} />

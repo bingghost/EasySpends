@@ -47,6 +47,7 @@ export class LedgerRepository {
         SELECT
           t.id,
           'transaction' AS source,
+          t.origin,
           t.type AS entry_type,
           t.amount_cents,
           t.note,
@@ -71,6 +72,7 @@ export class LedgerRepository {
         SELECT
           tr.id,
           'transfer' AS source,
+          NULL AS origin,
           'transfer' AS entry_type,
           tr.amount_cents,
           tr.note,

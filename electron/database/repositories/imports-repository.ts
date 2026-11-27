@@ -1,6 +1,14 @@
 import type Database from 'better-sqlite3'
 import type { ImportBatch, ImportSource } from '../types'
 
+const batchSelect = `
+  SELECT id, source, file_name, row_count, imported_count, skipped_count,
+    CASE WHEN revoked_at IS NOT NULL THEN 'revoked' ELSE status END AS status,
+    error_message, created_at, revoked_at, revoked_count,
+    (SELECT COUNT(*) FROM imported_records WHERE batch_id = import_batches.id) AS live_count
+  FROM import_batches
+`
+
 export class ImportsRepository {
   constructor(private readonly database: Database.Database) {}
 
@@ -14,8 +22,7 @@ export class ImportsRepository {
 
   findBatch(id: number): ImportBatch | undefined {
     return this.database.prepare(`
-      SELECT id, source, file_name, row_count, imported_count, skipped_count, status, error_message, created_at
-      FROM import_batches WHERE id = ? LIMIT 1
+      ${batchSelect} WHERE id = ?
     `).get(id) as ImportBatch | undefined
   }
 
@@ -50,10 +57,31 @@ export class ImportsRepository {
     return this.findBatch(id)!
   }
 
-  list(limit = 20): ImportBatch[] {
+  revokeBatch(id: number, expectedCount: number): ImportBatch {
+    // Deleting the batch's transactions also removes their deduplication keys via the foreign key.
+    const { changes } = this.database.prepare(`
+      DELETE FROM transactions
+      WHERE origin = 'import'
+        AND id IN (SELECT transaction_id FROM imported_records WHERE batch_id = ?)
+        AND NOT EXISTS (
+          SELECT 1 FROM imported_records WHERE transaction_id = transactions.id AND batch_id <> ?
+        )
+    `).run(id, id)
+    if (changes !== expectedCount) throw new Error('批次包含归属不一致的流水，撤销已取消')
+    this.database.prepare(`
+      UPDATE import_batches SET revoked_at = CURRENT_TIMESTAMP, revoked_count = ? WHERE id = ?
+    `).run(changes, id)
+    return this.findBatch(id)!
+  }
+
+  list(limit = 20, beforeId?: number): ImportBatch[] {
+    if (beforeId !== undefined) {
+      return this.database.prepare(`
+        ${batchSelect} WHERE id < ? ORDER BY id DESC LIMIT ?
+      `).all(beforeId, limit) as ImportBatch[]
+    }
     return this.database.prepare(`
-      SELECT id, source, file_name, row_count, imported_count, skipped_count, status, error_message, created_at
-      FROM import_batches ORDER BY id DESC LIMIT ?
+      ${batchSelect} ORDER BY id DESC LIMIT ?
     `).all(limit) as ImportBatch[]
   }
 }

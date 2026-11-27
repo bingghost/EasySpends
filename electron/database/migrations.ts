@@ -212,6 +212,52 @@ const migrations: Migration[] = [
         CREATE INDEX IF NOT EXISTS idx_notification_events_created ON notification_events(created_at);
       `)
     }
+  },
+  {
+    version: 6,
+    name: 'track-transaction-origin',
+    checksum: 'track-transaction-origin-v6',
+    up: (database) => {
+      // Before v6, recurring transactions were identifiable only by their generated note.
+      database.exec(`
+        ALTER TABLE transactions ADD COLUMN origin TEXT NOT NULL DEFAULT 'manual'
+          CHECK (origin IN ('manual', 'import', 'recurring'));
+
+        UPDATE transactions SET origin = 'import'
+        WHERE id IN (SELECT transaction_id FROM imported_records);
+
+        UPDATE transactions SET origin = 'recurring'
+        WHERE origin = 'manual' AND (note = '周期自动记账' OR note LIKE '% · 自动记账');
+      `)
+    }
+  },
+  {
+    version: 7,
+    name: 'track-import-revocation',
+    checksum: 'track-import-revocation-v7',
+    up: (database) => {
+      database.exec(`
+        ALTER TABLE import_batches ADD COLUMN revoked_at TEXT;
+        ALTER TABLE import_batches ADD COLUMN revoked_count INTEGER NOT NULL DEFAULT 0;
+        CREATE INDEX idx_imported_records_batch ON imported_records(batch_id);
+      `)
+    }
+  },
+  {
+    version: 8,
+    name: 'track-recurring-outcomes',
+    checksum: 'track-recurring-outcomes-v8',
+    up: (database) => {
+      database.exec(`
+        ALTER TABLE recurring_rules ADD COLUMN last_processed_month TEXT;
+        ALTER TABLE recurring_rules ADD COLUMN last_failure_at TEXT;
+        ALTER TABLE recurring_rules ADD COLUMN last_run_error TEXT;
+
+        UPDATE recurring_rules
+        SET last_processed_month = strftime('%Y-%m', next_run_on, 'start of month', '-1 month')
+        WHERE last_run_at IS NOT NULL;
+      `)
+    }
   }
 ]
 
@@ -233,60 +279,51 @@ function hasTable(database: Database.Database, name: string) {
 }
 
 function seedDefaultData(database: Database.Database) {
-  const accountCount = database.prepare('SELECT COUNT(*) AS count FROM accounts').get() as { count: number }
-  if (accountCount.count === 0) {
-    const insertAccount = database.prepare(
-      'INSERT INTO accounts (name, type, currency, opening_balance_cents) VALUES (?, ?, ?, ?)'
-    )
-    const seedAccounts = database.transaction(() => {
-      insertAccount.run('现金账户', 'cash', 'CNY', 0)
-      insertAccount.run('银行卡', 'bank', 'CNY', 0)
-    })
-    seedAccounts()
-  }
+  const insertAccount = database.prepare(
+    'INSERT INTO accounts (name, type, currency, opening_balance_cents) VALUES (?, ?, ?, ?)'
+  )
+  insertAccount.run('现金账户', 'cash', 'CNY', 0)
+  insertAccount.run('银行卡', 'bank', 'CNY', 0)
 
-  const categoryCount = database.prepare('SELECT COUNT(*) AS count FROM categories').get() as { count: number }
-  if (categoryCount.count === 0) {
-    const insertCategory = database.prepare('INSERT INTO categories (name, type, color) VALUES (?, ?, ?)')
-    const seedCategories = database.transaction(() => {
-      for (const [name, color] of defaultExpenseCategories) insertCategory.run(name, 'expense', color)
-      for (const [name, color] of defaultIncomeCategories) insertCategory.run(name, 'income', color)
-    })
-    seedCategories()
-  }
+  const insertCategory = database.prepare('INSERT INTO categories (name, type, color) VALUES (?, ?, ?)')
+  for (const [name, color] of defaultExpenseCategories) insertCategory.run(name, 'expense', color)
+  for (const [name, color] of defaultIncomeCategories) insertCategory.run(name, 'income', color)
 }
 
 export function runMigrations(database: Database.Database) {
-  ensureMigrationTable(database)
+  const migrate = database.transaction(() => {
+    ensureMigrationTable(database)
 
-  // 当前版本发布前已经存在的 MVP 数据库没有 schema_migrations，
-  // 将其视为 v1 已完成，避免重新执行建表迁移。
-  const migrationCount = database.prepare('SELECT COUNT(*) AS count FROM schema_migrations').get() as { count: number }
-  if (migrationCount.count === 0 && hasTable(database, 'accounts') && hasTable(database, 'categories') && hasTable(database, 'transactions')) {
-    database.prepare(`
-      INSERT INTO schema_migrations (version, name, checksum)
-      VALUES (?, ?, ?)
-    `).run(1, 'create-mvp-finance-tables', 'legacy-mvp-database-v1')
-  }
+    const hasMigrations = Boolean(database.prepare('SELECT 1 FROM schema_migrations LIMIT 1').get())
+    const existingLedgerTables = ['accounts', 'categories', 'transactions'].filter((name) => hasTable(database, name))
+    const isNewLedger = !hasMigrations && existingLedgerTables.length === 0
 
-  for (const migration of migrations) {
-    const applied = database.prepare('SELECT checksum FROM schema_migrations WHERE version = ?').get(migration.version) as { checksum?: string } | undefined
-    if (applied) {
-      if (applied.checksum !== migration.checksum && applied.checksum !== 'legacy-mvp-database-v1') {
-        throw new Error(`数据库迁移校验失败：v${migration.version} ${migration.name}`)
-      }
-      continue
+    // 早期 MVP 已有三张核心表，迁移记录从 v1 补记。
+    if (!hasMigrations && existingLedgerTables.length === 3) {
+      database.prepare(`
+        INSERT INTO schema_migrations (version, name, checksum)
+        VALUES (?, ?, ?)
+      `).run(1, 'create-mvp-finance-tables', 'legacy-mvp-database-v1')
     }
 
-    const applyMigration = database.transaction(() => {
+    for (const migration of migrations) {
+      const applied = database.prepare('SELECT checksum FROM schema_migrations WHERE version = ?').get(migration.version) as { checksum?: string } | undefined
+      if (applied) {
+        const isLegacyV1 = migration.version === 1 && applied.checksum === 'legacy-mvp-database-v1'
+        if (applied.checksum !== migration.checksum && !isLegacyV1) {
+          throw new Error(`数据库迁移校验失败：v${migration.version} ${migration.name}`)
+        }
+        continue
+      }
+
       migration.up(database)
       database.prepare(`
         INSERT INTO schema_migrations (version, name, checksum)
         VALUES (?, ?, ?)
       `).run(migration.version, migration.name, migration.checksum)
-    })
-    applyMigration()
-  }
+    }
 
-  seedDefaultData(database)
+    if (isNewLedger) seedDefaultData(database)
+  })
+  migrate.immediate()
 }

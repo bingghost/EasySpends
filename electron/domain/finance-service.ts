@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3'
 import { AccountsRepository } from '../database/repositories/accounts-repository'
 import { CategoriesRepository } from '../database/repositories/categories-repository'
-import { TransactionsRepository } from '../database/repositories/transactions-repository'
+import { TransactionsRepository, type TransactionRecord } from '../database/repositories/transactions-repository'
 import { TransfersRepository } from '../database/repositories/transfers-repository'
 import { LedgerRepository } from '../database/repositories/ledger-repository'
 import { BudgetsRepository } from '../database/repositories/budgets-repository'
@@ -30,7 +30,8 @@ import type {
   NewTransferInput,
   TransactionType,
   UpdateAccountInput,
-  UpdateCategoryInput
+  UpdateCategoryInput,
+  UpdateTransactionInput
 } from '../database/types'
 
 const DATE_ONLY_PATTERN = /^\d{4}-\d{2}-\d{2}$/
@@ -474,20 +475,28 @@ export class FinanceService {
 
   createTransaction(input: unknown) {
     const normalized = this.validateTransactionInput(input)
-    const create = this.database.transaction(() => {
-      if (!this.accounts.exists(normalized.accountId)) {
-        throw new Error('所选账户不存在或已被删除')
-      }
-
-      const category = this.categories.findById(normalized.categoryId, false)
-      if (!category) throw new Error('所选分类不存在或已归档')
-      if (category.type !== normalized.type) {
-        throw new Error('分类类型与交易类型不匹配')
-      }
-
+    this.database.transaction(() => {
+      this.validateTransactionReferences(normalized)
       this.transactions.insert(normalized)
-    })
-    create()
+    })()
+    return this.getDashboard()
+  }
+
+  updateTransaction(id: unknown, input: unknown) {
+    assertPositiveInteger(id, '交易 ID')
+    if (!input || typeof input !== 'object') throw new Error('记账参数无效')
+    const value = input as Partial<UpdateTransactionInput>
+    this.database.transaction(() => {
+      const current = this.transactions.findForUpdate(id)
+      if (!current) throw new Error('收支记录不存在或已被删除')
+      if (current.origin !== 'manual') throw new Error('只能编辑手工收支记录')
+      if (typeof value.amount !== 'number') throw new Error('金额必须大于 0')
+      if (typeof value.occurredAt !== 'string' || !value.occurredAt) throw new Error('日期格式无效')
+      if (value.note !== undefined && typeof value.note !== 'string') throw new Error('备注格式无效')
+      const normalized = this.validateTransactionInput({ ...value, type: current.type })
+      this.validateTransactionReferences(normalized, current)
+      this.transactions.update(id, normalized)
+    }).immediate()
     return this.getDashboard()
   }
 
@@ -626,14 +635,16 @@ export class FinanceService {
     return color
   }
 
-  private validateTransactionInput(input: unknown): {
-    type: TransactionType
-    amountCents: number
-    accountId: number
-    categoryId: number
-    occurredAt: string
-    note: string
-  } {
+  private validateTransactionReferences(record: TransactionRecord, current?: { account_id: number; category_id: number }) {
+    if (!this.accounts.exists(record.accountId, record.accountId === current?.account_id)) {
+      throw new Error('所选账户不存在、已归档或已被删除')
+    }
+    const category = this.categories.findById(record.categoryId, record.categoryId === current?.category_id)
+    if (!category) throw new Error('所选分类不存在或已归档')
+    if (category.type !== record.type) throw new Error('分类类型与交易类型不匹配')
+  }
+
+  private validateTransactionInput(input: unknown): TransactionRecord {
     if (!input || typeof input !== 'object') throw new Error('记账参数无效')
     const value = input as Partial<NewTransactionInput>
 
@@ -647,7 +658,7 @@ export class FinanceService {
     if (!Number.isSafeInteger(amountCents) || amountCents <= 0) throw new Error('金额超出可处理范围')
 
     const occurredAt = value.occurredAt || formatDateOnly(new Date())
-    if (!isValidDateOnly(occurredAt)) throw new Error('日期格式无效')
+    if (typeof occurredAt !== 'string' || !isValidDateOnly(occurredAt)) throw new Error('日期格式无效')
 
     const note = typeof value.note === 'string' ? value.note.trim() : ''
     if (note.length > 500) throw new Error('备注不能超过 500 个字符')

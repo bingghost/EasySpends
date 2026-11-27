@@ -22,7 +22,7 @@ export class RecurringRepository {
       SELECT r.id, r.name, r.type, r.amount_cents, r.account_id, a.name AS account_name,
         r.category_id, c.name AS category_name, c.color AS category_color,
         r.day_of_month, r.next_run_on, r.note, r.is_enabled, r.last_run_at,
-        r.created_at, r.updated_at
+        r.last_processed_month, r.last_failure_at, r.last_run_error, r.created_at, r.updated_at
       FROM recurring_rules r
       JOIN accounts a ON a.id = r.account_id
       JOIN categories c ON c.id = r.category_id
@@ -36,7 +36,7 @@ export class RecurringRepository {
       SELECT r.id, r.name, r.type, r.amount_cents, r.account_id, a.name AS account_name,
         r.category_id, c.name AS category_name, c.color AS category_color,
         r.day_of_month, r.next_run_on, r.note, r.is_enabled, r.last_run_at,
-        r.created_at, r.updated_at
+        r.last_processed_month, r.last_failure_at, r.last_run_error, r.created_at, r.updated_at
       FROM recurring_rules r
       JOIN accounts a ON a.id = r.account_id
       JOIN categories c ON c.id = r.category_id
@@ -44,18 +44,15 @@ export class RecurringRepository {
     `).get(id) as RecurringRule | undefined
   }
 
-  findDue(asOfDate: string): RecurringRule[] {
+  findDue(asOfDate: string, includeFailed: boolean, ruleId?: number): { id: number }[] {
     return this.database.prepare(`
-      SELECT r.id, r.name, r.type, r.amount_cents, r.account_id, a.name AS account_name,
-        r.category_id, c.name AS category_name, c.color AS category_color,
-        r.day_of_month, r.next_run_on, r.note, r.is_enabled, r.last_run_at,
-        r.created_at, r.updated_at
+      SELECT r.id
       FROM recurring_rules r
-      JOIN accounts a ON a.id = r.account_id
-      JOIN categories c ON c.id = r.category_id
       WHERE r.is_enabled = 1 AND r.next_run_on <= ?
+        AND (? = 1 OR r.last_run_error IS NULL)
+        AND (? IS NULL OR r.id = ?)
       ORDER BY r.next_run_on ASC, r.id ASC
-    `).all(asOfDate) as RecurringRule[]
+    `).all(asOfDate, Number(includeFailed), ruleId ?? null, ruleId ?? null) as { id: number }[]
   }
 
   save(record: RecurringRecord, id?: number) {
@@ -63,9 +60,13 @@ export class RecurringRepository {
       this.database.prepare(`
         UPDATE recurring_rules
         SET name = ?, type = ?, amount_cents = ?, account_id = ?, category_id = ?,
-          day_of_month = ?, next_run_on = ?, note = ?, is_enabled = ?, updated_at = CURRENT_TIMESTAMP
+          day_of_month = ?, note = ?, is_enabled = ?,
+          last_failure_at = CASE WHEN next_run_on = ? THEN last_failure_at END,
+          last_run_error = CASE WHEN next_run_on = ? THEN last_run_error END,
+          next_run_on = ?, updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
-      `).run(record.name, record.type, record.amountCents, record.accountId, record.categoryId, record.dayOfMonth, record.nextRunOn, record.note, record.isEnabled, id)
+      `).run(record.name, record.type, record.amountCents, record.accountId, record.categoryId,
+        record.dayOfMonth, record.note, record.isEnabled, record.nextRunOn, record.nextRunOn, record.nextRunOn, id)
       return this.findById(id)!
     }
     const result = this.database.prepare(`
@@ -75,12 +76,21 @@ export class RecurringRepository {
     return this.findById(Number(result.lastInsertRowid))!
   }
 
-  markRun(id: number, nextRunOn: string, runAt: string) {
+  markRun(id: number, occurredAt: string, nextRunOn: string, runAt: string) {
     this.database.prepare(`
       UPDATE recurring_rules
-      SET last_run_at = ?, next_run_on = ?, updated_at = CURRENT_TIMESTAMP
+      SET last_run_at = ?, next_run_on = ?, last_processed_month = ?,
+        last_failure_at = NULL, last_run_error = NULL, updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
-    `).run(runAt, nextRunOn, id)
+    `).run(runAt, nextRunOn, occurredAt.slice(0, 7), id)
+  }
+
+  markFailure(id: number, runAt: string, message: string) {
+    this.database.prepare(`
+      UPDATE recurring_rules
+      SET last_failure_at = ?, last_run_error = ?, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `).run(runAt, message, id)
   }
 
   remove(id: number) {

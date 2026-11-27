@@ -1,12 +1,13 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
 import EncryptedDatabaseConstructor from 'better-sqlite3-multiple-ciphers'
-import type BetterSqlite3 from 'better-sqlite3'
-import { checkpointDatabase } from '../database/connection'
+import {
+  assertNoDatabaseSidecars, checkpointForCopy, copyDatabaseForSafety, verifyDatabaseIntegrity, type EncryptedDatabase
+} from '../database/connection'
+import { runMigrations } from '../database/migrations'
 import type { BackupResult, SecurityStatus } from '../database/types'
 
-type EncryptedDatabase = BetterSqlite3.Database & { key(key: Buffer): void; rekey(key: Buffer): void }
 type KeyStorage = SecurityStatus['keyStorage']
 const MAGIC = Buffer.from('EASYSPENDS-BACKUP-V1\0', 'utf8')
 const NONCE_LENGTH = 12
@@ -22,7 +23,7 @@ export class BackupService {
     private readonly databasePath: string,
     private readonly databaseKey: string,
     private readonly keyStorage: KeyStorage,
-    private readonly database?: EncryptedDatabase
+    private readonly database: EncryptedDatabase
   ) {}
 
   getSecurityStatus(): SecurityStatus {
@@ -36,49 +37,83 @@ export class BackupService {
 
   createBackup(targetPath: string): BackupResult {
     if (!targetPath) throw new Error('备份目标路径不能为空')
-    mkdirSync(join(this.userDataPath, 'backups'), { recursive: true })
-    if (!this.database || !this.database.open) throw new Error('数据库尚未打开，无法创建备份')
-    checkpointDatabase(this.database, 'TRUNCATE')
-    const plainDbBytes = readFileSync(this.databasePath)
+    if (!this.database.open) throw new Error('数据库尚未打开，无法创建备份')
+    const target = resolve(targetPath)
+    const directory = realpathSync(dirname(target))
+    const name = basename(target)
+    const dbName = basename(this.databasePath).toLowerCase()
+    const normalizedName = name.toLowerCase()
+    const destination = statSync(directory)
+    const userData = statSync(this.userDataPath)
+    if (destination.dev === userData.dev && destination.ino === userData.ino &&
+      ([dbName, `${dbName}-wal`, `${dbName}-shm`, `${dbName}-journal`, '.database-key'].includes(normalizedName) ||
+        normalizedName.startsWith('easyspends-pre-'))) {
+      throw new Error('备份目标不能覆盖数据库、密钥或保护副本')
+    }
+    checkpointForCopy(this.database)
+    const databaseBytes = readFileSync(this.databasePath)
     const nonce = randomBytes(NONCE_LENGTH)
     const cipher = createCipheriv('aes-256-gcm', backupKey(this.databaseKey), nonce)
-    const ciphertext = Buffer.concat([cipher.update(plainDbBytes), cipher.final()])
-    const tag = cipher.getAuthTag()
-    const payload = Buffer.concat([MAGIC, nonce, tag, ciphertext])
-    writeFileSync(targetPath, payload, { mode: 0o600 })
+    const ciphertext = Buffer.concat([cipher.update(databaseBytes), cipher.final()])
+    const payload = Buffer.concat([MAGIC, nonce, cipher.getAuthTag(), ciphertext])
+    const stage = mkdtempSync(join(directory, '.backup-'))
+    try {
+      const tempPath = join(stage, 'backup.esb')
+      writeFileSync(tempPath, payload, { mode: 0o600, flush: true })
+      renameSync(tempPath, join(directory, name))
+    } finally {
+      rmSync(stage, { recursive: true, force: true })
+    }
     return { path: targetPath, bytes: payload.byteLength, createdAt: new Date().toISOString(), encrypted: true }
   }
 
+  // Only a fully authenticated, usable candidate can close the live connection.
+  // Once the connection closes, the caller must reopen it even if replacement fails.
   restoreBackup(backupPath: string): BackupResult {
     if (!backupPath || !existsSync(backupPath)) throw new Error('备份文件不存在')
+    if (!this.database.open) throw new Error('数据库尚未打开，无法恢复备份')
     const payload = readFileSync(backupPath)
-    if (payload.subarray(0, MAGIC.length).compare(MAGIC) !== 0) throw new Error('不是 EasySpends 加密备份文件')
     const nonceStart = MAGIC.length
     const tagStart = nonceStart + NONCE_LENGTH
     const ciphertextStart = tagStart + TAG_LENGTH
-    const nonce = payload.subarray(nonceStart, tagStart)
-    const tag = payload.subarray(tagStart, ciphertextStart)
-    const ciphertext = payload.subarray(ciphertextStart)
-    const decipher = createDecipheriv('aes-256-gcm', backupKey(this.databaseKey), nonce)
-    decipher.setAuthTag(tag)
-    const restoredBytes = Buffer.concat([decipher.update(ciphertext), decipher.final()])
-    const tempPath = join(this.userDataPath, `.restore-${Date.now()}.db`)
-    const safetyPath = join(this.userDataPath, `easyspends-pre-restore-${Date.now()}.db`)
+    if (payload.length <= ciphertextStart || !payload.subarray(0, nonceStart).equals(MAGIC)) {
+      throw new Error('不是有效的 EasySpends 加密备份文件')
+    }
+    let restoredBytes: Buffer
     try {
-      writeFileSync(tempPath, restoredBytes, { mode: 0o600 })
-      const validationDb = new EncryptedDatabaseConstructor(tempPath) as unknown as EncryptedDatabase
-      validationDb.key(Buffer.from(this.databaseKey, 'base64url'))
-      const quickCheck = validationDb.pragma('quick_check') as Array<{ quick_check: string }>
-      const schemaCheck = validationDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'").get()
-      validationDb.close()
-      if (quickCheck[0]?.quick_check !== 'ok' || !schemaCheck) throw new Error('备份数据库完整性检查失败')
-      if (existsSync(this.databasePath)) copyFileSync(this.databasePath, safetyPath)
-      for (const sidecar of [`${this.databasePath}-wal`, `${this.databasePath}-shm`]) if (existsSync(sidecar)) rmSync(sidecar, { force: true })
-      renameSync(tempPath, this.databasePath)
+      const decipher = createDecipheriv('aes-256-gcm', backupKey(this.databaseKey), payload.subarray(nonceStart, tagStart))
+      decipher.setAuthTag(payload.subarray(tagStart, ciphertextStart))
+      restoredBytes = Buffer.concat([decipher.update(payload.subarray(ciphertextStart)), decipher.final()])
+    } catch {
+      throw new Error('备份认证失败：文件已损坏或密钥不匹配')
+    }
+
+    const stage = mkdtempSync(join(this.userDataPath, '.restore-'))
+    try {
+      const candidatePath = join(stage, 'candidate.db')
+      writeFileSync(candidatePath, restoredBytes, { mode: 0o600, flush: true })
+      const candidate = new EncryptedDatabaseConstructor(candidatePath) as unknown as EncryptedDatabase
+      try {
+        candidate.key(Buffer.from(this.databaseKey, 'base64url'))
+        const schema = candidate.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'").get()
+        if (!schema) throw new Error('备份缺少 EasySpends 迁移记录')
+        candidate.pragma('foreign_keys = ON')
+        verifyDatabaseIntegrity(candidate)
+        runMigrations(candidate)
+        verifyDatabaseIntegrity(candidate)
+        checkpointForCopy(candidate)
+      } finally {
+        candidate.close()
+      }
+      assertNoDatabaseSidecars(candidatePath)
+      checkpointForCopy(this.database)
+      this.database.close()
+      assertNoDatabaseSidecars(this.databasePath)
+      copyDatabaseForSafety(this.databasePath, 'restore')
+      renameSync(candidatePath, this.databasePath)
       return { path: backupPath, bytes: payload.byteLength, createdAt: new Date().toISOString(), encrypted: true }
-    } catch (error) {
-      if (existsSync(tempPath)) rmSync(tempPath, { force: true })
-      throw error
+    } finally {
+      rmSync(stage, { recursive: true, force: true })
     }
   }
 }

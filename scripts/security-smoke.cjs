@@ -1,44 +1,71 @@
 const assert = require('node:assert/strict')
-const { createCipheriv, createDecipheriv, createHash, randomBytes } = require('node:crypto')
-const { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs')
-const { join } = require('node:path')
-const Database = require('better-sqlite3-multiple-ciphers')
+const { spawnSync } = require('node:child_process')
+const { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } = require('node:fs')
+const { tmpdir } = require('node:os')
+const { join, resolve } = require('node:path')
 
-const root = join('/tmp', `easyspends-security-${process.pid}`)
-mkdirSync(root, { recursive: true })
-const databasePath = join(root, 'secure.db')
-const key = randomBytes(32)
-const wrongKey = randomBytes(32)
+const project = resolve(__dirname, '..')
 
-const database = new Database(databasePath)
-database.exec('CREATE TABLE ledger (id INTEGER PRIMARY KEY, amount_cents INTEGER NOT NULL)')
-database.prepare('INSERT INTO ledger (amount_cents) VALUES (?)').run(12345)
-database.rekey(key)
-database.close()
-assert.notEqual(readFileSync(databasePath).subarray(0, 15).toString(), 'SQLite format 3')
+async function main() {
+  assert.ok(process.argv.length === 2 || (process.argv.length === 3 && process.argv[2] === '--node-only'))
+  const nodeOnly = process.argv[2] === '--node-only'
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'easyspends-security-')))
+  try {
+    symlinkSync(join(project, 'node_modules'), join(root, 'node_modules'), 'dir')
+    const { build } = await import('vite')
+    const bundle = join(root, 'security-service-smoke.cjs')
+    await build({
+      configFile: false,
+      logLevel: 'error',
+      build: {
+        outDir: root,
+        emptyOutDir: false,
+        minify: false,
+        lib: {
+          entry: join(__dirname, 'security-service-smoke.mjs'),
+          formats: ['cjs'],
+          fileName: () => 'security-service-smoke.cjs'
+        },
+        rollupOptions: {
+          external: (id) => id.startsWith('node:') || id === 'electron' || id === 'better-sqlite3-multiple-ciphers'
+        }
+      }
+    })
+    const env = { ...process.env }
+    delete env.ELECTRON_RUN_AS_NODE
+    delete env.ELECTRON_RENDERER_URL
 
-const reopened = new Database(databasePath)
-reopened.key(key)
-assert.equal(reopened.prepare('SELECT amount_cents FROM ledger WHERE id = 1').get().amount_cents, 12345)
-reopened.close()
+    const run = (executable, args, phase) => {
+      const result = spawnSync(executable, args, { cwd: project, env, encoding: 'utf8', timeout: 30_000, killSignal: 'SIGKILL' })
+      if (result.stdout) process.stdout.write(result.stdout)
+      if (result.stderr) process.stderr.write(result.stderr)
+      if (result.error) throw result.error
+      assert.equal(result.signal, null, `${phase} exited with signal ${result.signal}`)
+      assert.equal(result.status, 0, `${phase} exited with code ${result.status}`)
+      const results = result.stdout.split('\n').filter((line) => line.startsWith('{"status":"passed"'))
+      assert.equal(results.length, 1, `${phase} did not report its assertions`)
+      const evidence = JSON.parse(results[0])
+      assert.equal(evidence.phase, phase)
+      assert.equal(evidence.keyStorage, executable === process.execPath ? 'substitute-random-key' : 'macos-keychain')
+    }
 
-const wrong = new Database(databasePath)
-wrong.key(wrongKey)
-assert.throws(() => wrong.prepare('SELECT * FROM ledger').all(), /not a database|file is not a database/i)
-wrong.close()
+    const nodeRoot = join(root, 'node')
+    mkdirSync(nodeRoot)
+    run(process.execPath, [bundle, nodeRoot, 'round-trip'], 'round-trip')
+    if (nodeOnly) return
 
-const MAGIC = Buffer.from('EASYSPENDS-BACKUP-V1\\0', 'utf8')
-const nonce = randomBytes(12)
-const backupKey = createHash('sha256').update(Buffer.concat([Buffer.from('EasySpends backup v1\\0'), key])).digest()
-const cipher = createCipheriv('aes-256-gcm', backupKey, nonce)
-const encrypted = Buffer.concat([cipher.update(readFileSync(databasePath)), cipher.final()])
-const payload = Buffer.concat([MAGIC, nonce, cipher.getAuthTag(), encrypted])
-const backupPath = join(root, 'backup.esb')
-writeFileSync(backupPath, payload, { mode: 0o600 })
-const decipher = createDecipheriv('aes-256-gcm', backupKey, nonce)
-decipher.setAuthTag(payload.subarray(MAGIC.length + 12, MAGIC.length + 12 + 16))
-const decrypted = Buffer.concat([decipher.update(payload.subarray(MAGIC.length + 12 + 16)), decipher.final()])
-assert.deepEqual(decrypted, readFileSync(databasePath))
-assert.equal(existsSync(backupPath), true)
-rmSync(root, { recursive: true, force: true })
-console.log(JSON.stringify({ status: 'passed', sqlite_file_encrypted: true, wrong_key_rejected: true, backup_authenticated: true }))
+    const hostRoot = join(root, 'host')
+    const electronProfile = join(hostRoot, 'electron')
+    mkdirSync(electronProfile, { recursive: true })
+    for (const phase of ['round-trip', 'process-restart']) {
+      run(require('electron'), [bundle, hostRoot, phase, `--user-data-dir=${electronProfile}`], phase)
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+main().catch((error) => {
+  console.error(error)
+  process.exitCode = 1
+})

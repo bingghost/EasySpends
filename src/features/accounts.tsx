@@ -131,7 +131,7 @@ export function TransferModal({ accounts, onClose, onCreated }: { accounts: Acco
   const [fromAccountId, setFromAccountId] = useState(String(activeAccounts[0]?.id ?? ''))
   const [toAccountId, setToAccountId] = useState(String(activeAccounts[1]?.id ?? activeAccounts[0]?.id ?? ''))
   const [amount, setAmount] = useState('')
-  const [occurredAt, setOccurredAt] = useState(new Date().toISOString().slice(0, 10))
+  const [occurredAt, setOccurredAt] = useState(new Date().toLocaleDateString('sv-SE'))
   const [note, setNote] = useState('')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')

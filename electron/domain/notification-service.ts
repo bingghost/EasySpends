@@ -1,6 +1,6 @@
 import { BudgetsRepository } from '../database/repositories/budgets-repository'
 import { NotificationsRepository } from '../database/repositories/notifications-repository'
-import type { NotificationEvent, NotificationSettings, UpdateNotificationSettingsInput } from '../database/types'
+import type { NotificationEvent, NotificationSettings, RecurringRunResult, UpdateNotificationSettingsInput } from '../database/types'
 
 export interface NotificationPublisher {
   publish(event: NotificationEvent): void
@@ -51,10 +51,13 @@ export class NotificationService {
     if (event) this.publisher.publish(event)
   }
 
-  notifyRecurring(runDate: string, count: number) {
+  notifyRecurring(results: RecurringRunResult[]) {
+    if (results.length === 0) return
     const settings = this.notifications.getSettings()
-    if (!settings.recurring_enabled || count <= 0) return
-    const event = this.notifications.recordOnce('recurring', runDate, '周期记账已执行', `今天自动生成了 ${count} 笔周期记账流水。`)
-    if (event) this.publisher.publish(event)
+    if (!settings.recurring_enabled) return
+    const event = this.notifications.recordOnce('recurring', `transaction:${results[0].transaction_id}`, '周期记账已执行', `本次生成了 ${results.length} 笔周期记账流水。`)
+    if (event) {
+      try { this.publisher.publish(event) } catch (error) { console.warn('无法显示周期记账桌面通知', error) }
+    }
   }
 }

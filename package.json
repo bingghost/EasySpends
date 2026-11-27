@@ -10,9 +10,9 @@
     "dev": "electron-vite dev",
     "build": "electron-vite build",
     "code:intel": "node scripts/ts-code-intel.mjs",
-    "test:db": "node scripts/database-smoke.cjs",
+    "test:db": "node scripts/database-smoke.cjs && pnpm build && node scripts/electron-startup-smoke.cjs",
     "test:accounts": "node scripts/account-transfer-smoke.cjs",
-    "test:ledger": "node scripts/ledger-smoke.cjs",
+    "test:ledger": "node scripts/ledger-smoke.cjs && node scripts/ledger-edit-check.cjs",
     "test:analytics": "node scripts/analytics-budget-smoke.cjs",
     "test:automation": "node scripts/automation-smoke.cjs",
     "test:security": "node scripts/security-smoke.cjs",
@@ -48,8 +48,12 @@
       "package.json"
     ],
     "mac": {
+      "artifactName": "${productName}-${version}-${arch}.${ext}",
       "category": "public.app-category.finance",
+      "hardenedRuntime": false,
+      "identity": "-",
       "icon": "resources/icon.png",
+      "notarize": false,
       "target": [
         "dmg",
         "zip"

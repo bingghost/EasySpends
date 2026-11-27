@@ -11,6 +11,7 @@ import type {
   ImportSource,
   ImportBatch,
   NotificationEvent,
+  DesktopNotificationStatus,
   NotificationSettings,
   RecurringRule,
   RecurringRunResult,
@@ -27,7 +28,9 @@ import type {
   LedgerEntry,
   LedgerEntryType,
   LedgerListOptions,
+  LedgerTransaction,
   NewTransactionInput,
+  UpdateTransactionInput,
   NewTransferInput,
   SaveBudgetInput,
   Transaction,
@@ -53,6 +56,7 @@ export type {
   ImportSource,
   ImportBatch,
   NotificationEvent,
+  DesktopNotificationStatus,
   NotificationSettings,
   RecurringRule,
   RecurringRunResult,
@@ -69,7 +73,9 @@ export type {
   LedgerEntry,
   LedgerEntryType,
   LedgerListOptions,
+  LedgerTransaction,
   NewTransactionInput,
+  UpdateTransactionInput,
   NewTransferInput,
   SaveBudgetInput,
   Transaction,
@@ -103,13 +109,25 @@ const api = {
   getRecurringRules: (includeDisabled = true) => ipcRenderer.invoke('recurring:list', includeDisabled) as Promise<RecurringRule[]>,
   saveRecurringRule: (input: SaveRecurringRuleInput) => ipcRenderer.invoke('recurring:save', input) as Promise<RecurringRule>,
   deleteRecurringRule: (id: number) => ipcRenderer.invoke('recurring:delete', id) as Promise<void>,
-  runRecurringDue: () => ipcRenderer.invoke('recurring:run-now') as Promise<RecurringRunResult[]>,
+  runRecurringDue: (ruleId?: number) => ipcRenderer.invoke('recurring:run-now', ruleId) as Promise<RecurringRunResult[]>,
+  onRecurringChanged: (listener: (error?: string) => void) => {
+    const handle = (_event: Electron.IpcRendererEvent, error?: string) => listener(error)
+    ipcRenderer.on('recurring:changed', handle)
+    return () => { ipcRenderer.removeListener('recurring:changed', handle) }
+  },
   previewImport: (input: ImportTransactionsInput) => ipcRenderer.invoke('imports:preview', input) as Promise<ImportPreview>,
   importTransactions: (input: ImportTransactionsInput) => ipcRenderer.invoke('imports:run', input) as Promise<ImportResult>,
-  getImportHistory: (limit?: number) => ipcRenderer.invoke('imports:history', limit) as Promise<ImportBatch[]>,
+  getImportHistory: (limit?: number, beforeId?: number) => ipcRenderer.invoke('imports:history', limit, beforeId) as Promise<ImportBatch[]>,
+  revokeImportBatch: (id: number, expectedCount: number) => ipcRenderer.invoke('imports:revoke', id, expectedCount) as Promise<ImportBatch>,
   getNotificationSettings: () => ipcRenderer.invoke('notifications:get-settings') as Promise<NotificationSettings>,
   updateNotificationSettings: (input: UpdateNotificationSettingsInput) => ipcRenderer.invoke('notifications:update-settings', input) as Promise<NotificationSettings>,
   getNotificationHistory: (limit?: number) => ipcRenderer.invoke('notifications:list', limit) as Promise<NotificationEvent[]>,
+  getDesktopNotificationStatus: () => ipcRenderer.invoke('notifications:get-desktop-status') as Promise<DesktopNotificationStatus>,
+  onDesktopNotificationStatusChanged: (listener: (status: DesktopNotificationStatus) => void) => {
+    const handle = (_event: Electron.IpcRendererEvent, status: DesktopNotificationStatus) => listener(status)
+    ipcRenderer.on('notifications:desktop-status-changed', handle)
+    return () => { ipcRenderer.removeListener('notifications:desktop-status-changed', handle) }
+  },
   getCategories: (type?: TransactionType, includeArchived = false) =>
     ipcRenderer.invoke('categories:list', type, includeArchived) as Promise<Category[]>,
   createCategory: (input: CreateCategoryInput) =>
@@ -124,6 +142,7 @@ const api = {
     ipcRenderer.invoke('categories:delete', id) as Promise<CategoryMutationResult>,
   getTransactions: (limit?: number) => ipcRenderer.invoke('transactions:list', limit) as Promise<Transaction[]>,
   createTransaction: (input: NewTransactionInput) => ipcRenderer.invoke('transactions:create', input) as Promise<DashboardData>,
+  updateTransaction: (id: number, input: UpdateTransactionInput) => ipcRenderer.invoke('transactions:update', id, input) as Promise<DashboardData>,
   deleteTransaction: (id: number) => ipcRenderer.invoke('transactions:delete', id) as Promise<DashboardData>,
   openDataFolder: () => ipcRenderer.invoke('app:open-data-folder') as Promise<string>,
   getBackgroundSettings: () => ipcRenderer.invoke('background:get-settings') as Promise<BackgroundSettings>,

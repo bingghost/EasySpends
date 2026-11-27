@@ -39,3 +39,68 @@ assert.equal(db.prepare('PRAGMA quick_check').get().quick_check, 'ok')
 
 console.log(JSON.stringify({ status: 'passed', recurring_rules_due: due.length, generated_transaction_id: transaction.lastInsertRowid, import_deduplication: true, notifications_deduplicated: true }))
 db.close()
+
+async function runAutomationChecks() {
+  const { spawnSync } = require('node:child_process')
+  const { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } = require('node:fs')
+  const { tmpdir } = require('node:os')
+  const { join, resolve } = require('node:path')
+  const { build } = await import('vite')
+  const mode = process.argv[2]
+  assert.ok(process.argv.length === 2 || (process.argv.length === 3 && mode === '--node-only'))
+  const project = resolve(__dirname, '..')
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'easyspends-automation-')))
+  try {
+    const profile = join(root, 'service')
+    mkdirSync(profile)
+    symlinkSync(join(project, 'node_modules'), join(root, 'node_modules'), 'dir')
+
+    const env = { ...process.env }
+    delete env.ELECTRON_RUN_AS_NODE
+    delete env.ELECTRON_RENDERER_URL
+    function check(executable, args, phase, timeout = 60_000) {
+      const result = spawnSync(executable, args, { cwd: project, env, encoding: 'utf8', timeout, killSignal: 'SIGKILL' })
+      if (result.stdout) process.stdout.write(result.stdout)
+      if (result.stderr) process.stderr.write(result.stderr)
+      if (result.error) throw result.error
+      assert.equal(result.signal, null, `${phase} exited with signal ${result.signal}`)
+      assert.equal(result.status, 0, `${phase} exited with code ${result.status}`)
+      assert.ok(result.stdout.split('\n').some((line) => line.startsWith('{"status":"passed"') && JSON.parse(line).phase === phase))
+    }
+
+    for (const name of ['import', 'recurring']) {
+      const bundle = `${name}-service-smoke.cjs`
+      await build({
+        configFile: false, logLevel: 'error',
+        build: {
+          outDir: root, emptyOutDir: false, minify: false,
+          lib: { entry: join(__dirname, `${name}-service-smoke.mjs`), formats: ['cjs'], fileName: () => bundle },
+          rollupOptions: { external: (id) => id.startsWith('node:') || id === 'better-sqlite3-multiple-ciphers' }
+        }
+      })
+      const serviceProfile = join(profile, name)
+      mkdirSync(serviceProfile)
+      check(process.execPath, [join(root, bundle), serviceProfile], `${name}-service`)
+    }
+    if (mode === '--node-only') return
+
+    const hostProfile = join(root, 'electron')
+    mkdirSync(hostProfile)
+    check(require('electron'), [join(__dirname, 'import-electron-smoke.cjs'), hostProfile,
+      `--user-data-dir=${hostProfile}`, '--hidden'], 'import-electron')
+
+    const recurringProfile = join(root, 'recurring-electron')
+    mkdirSync(recurringProfile)
+    for (const phase of ['recurring-electron-seed', 'recurring-electron-restart']) {
+      check(require('electron'), [join(__dirname, 'recurring-electron-smoke.cjs'), recurringProfile, phase,
+        `--user-data-dir=${recurringProfile}`], phase, 100_000)
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+runAutomationChecks().catch((error) => {
+  console.error('Automation regression failed:', error)
+  process.exitCode = 1
+})

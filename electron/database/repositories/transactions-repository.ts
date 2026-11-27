@@ -1,5 +1,7 @@
 import type Database from 'better-sqlite3'
-import type { MonthlySummary, NewTransactionInput, Transaction } from '../types'
+import type { MonthlySummary, NewTransactionInput, Transaction, TransactionOrigin } from '../types'
+
+type TransactionForUpdate = Pick<Transaction, 'type' | 'account_id' | 'category_id'> & { origin: TransactionOrigin }
 
 export interface TransactionRecord {
   type: NewTransactionInput['type']
@@ -35,18 +37,32 @@ export class TransactionsRepository {
     `).all(limit) as Transaction[]
   }
 
-  insert(record: TransactionRecord) {
+  findForUpdate(id: number) {
     return this.database.prepare(`
-      INSERT INTO transactions (type, amount_cents, account_id, category_id, note, occurred_at)
-      VALUES (?, ?, ?, ?, ?, ?)
+      SELECT type, account_id, category_id, origin FROM transactions WHERE id = ?
+    `).get(id) as TransactionForUpdate | undefined
+  }
+
+  insert(record: TransactionRecord, origin: TransactionOrigin = 'manual') {
+    return this.database.prepare(`
+      INSERT INTO transactions (type, amount_cents, account_id, category_id, note, occurred_at, origin)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
     `).run(
       record.type,
       record.amountCents,
       record.accountId,
       record.categoryId,
       record.note,
-      record.occurredAt
+      record.occurredAt,
+      origin
     )
+  }
+
+  update(id: number, record: TransactionRecord) {
+    this.database.prepare(`
+      UPDATE transactions SET amount_cents = ?, account_id = ?, category_id = ?, note = ?, occurred_at = ?
+      WHERE id = ?
+    `).run(record.amountCents, record.accountId, record.categoryId, record.note, record.occurredAt, id)
   }
 
   remove(id: number) {

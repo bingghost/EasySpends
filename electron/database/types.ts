@@ -3,6 +3,7 @@ export type TransactionType = 'income' | 'expense'
 export type AccountType = 'cash' | 'bank' | 'alipay' | 'wechat' | 'credit_card' | 'investment' | 'loan' | 'other'
 
 export type LedgerEntryType = TransactionType | 'transfer'
+export type TransactionOrigin = 'manual' | 'import' | 'recurring'
 export type ChartPeriod = 'month' | 'week'
 export type BudgetStatus = 'normal' | 'warning' | 'exceeded'
 
@@ -101,17 +102,13 @@ export interface Transaction {
   category_color: string
 }
 
-export interface LedgerEntry {
+interface LedgerEntryDetails {
   id: number
-  source: 'transaction' | 'transfer'
-  entry_type: LedgerEntryType
   amount_cents: number
   note: string
   occurred_at: string
   created_at: string
-  account_id: number | null
   account_name: string | null
-  category_id: number | null
   category_name: string | null
   category_color: string | null
   from_account_id: number | null
@@ -120,6 +117,22 @@ export interface LedgerEntry {
   to_account_name: string | null
   currency: string
 }
+
+export type LedgerTransaction = LedgerEntryDetails & {
+  source: 'transaction'
+  origin: TransactionOrigin
+  entry_type: TransactionType
+  account_id: number
+  category_id: number
+}
+
+export type LedgerEntry = LedgerTransaction | (LedgerEntryDetails & {
+  source: 'transfer'
+  origin: null
+  entry_type: 'transfer'
+  account_id: null
+  category_id: null
+})
 
 export interface LedgerListOptions {
   type?: LedgerEntryType | 'all'
@@ -246,6 +259,8 @@ export interface NewTransactionInput {
   note?: string
 }
 
+export type UpdateTransactionInput = Omit<NewTransactionInput, 'type'>
+
 export interface MonthlySummary {
   income_cents: number
   expense_cents: number
@@ -255,7 +270,7 @@ export interface MonthlySummary {
 
 export type AutomationSource = 'manual' | 'recurring' | 'csv' | 'wechat' | 'alipay' | 'other'
 export type ImportSource = 'csv' | 'wechat' | 'alipay' | 'other'
-export type ImportBatchStatus = 'processing' | 'completed' | 'failed'
+export type ImportBatchStatus = 'processing' | 'completed' | 'failed' | 'revoked'
 export type NotificationEventType = 'budget' | 'anomaly' | 'recurring' | 'import'
 
 export interface RecurringRule {
@@ -273,6 +288,9 @@ export interface RecurringRule {
   note: string
   is_enabled: number
   last_run_at: string | null
+  last_processed_month: string | null
+  last_failure_at: string | null
+  last_run_error: string | null
   created_at: string
   updated_at: string
 }
@@ -307,6 +325,9 @@ export interface ImportBatch {
   status: ImportBatchStatus
   error_message: string
   created_at: string
+  live_count: number
+  revoked_at: string | null
+  revoked_count: number
 }
 
 export interface ImportPreviewRow {
@@ -344,6 +365,10 @@ export interface ImportResult {
   batch: ImportBatch
   preview: ImportPreview
 }
+
+export type DesktopNotificationStatus =
+  | { state: 'idle' | 'pending' | 'accepted' | 'unsupported' }
+  | { state: 'failed'; reason: string }
 
 export interface NotificationSettings {
   budget_enabled: number

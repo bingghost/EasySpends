@@ -1,5 +1,5 @@
 import { ipcMain } from 'electron'
-import type { ImportTransactionsInput, TransactionType } from '../database/types'
+import type { ImportTransactionsInput, RecurringRunResult, TransactionType } from '../database/types'
 import type { FinanceService } from '../domain/finance-service'
 import type { RecurringService } from '../domain/recurring-service'
 import type { ImportService } from '../domain/import-service'
@@ -10,7 +10,7 @@ interface FinanceIpcDependencies {
   getRecurringService: () => RecurringService
   getImportService: () => ImportService
   getNotificationService: () => NotificationService
-  runRecurringDue: () => ReturnType<RecurringService['runDue']>
+  runRecurringDue: (includeFailed?: boolean, ruleId?: number) => RecurringRunResult[]
   runImport: (input: ImportTransactionsInput) => ReturnType<ImportService['importTransactions']>
   notifyAfterTransaction: (input: unknown) => void
 }
@@ -36,10 +36,14 @@ export function registerFinanceIpcHandlers(dependencies: FinanceIpcDependencies)
   ipcMain.handle('recurring:list', (_, includeDisabled = true) => getRecurringService().list(includeDisabled))
   ipcMain.handle('recurring:save', (_, input: unknown) => getRecurringService().save(input))
   ipcMain.handle('recurring:delete', (_, id: unknown) => getRecurringService().delete(id))
-  ipcMain.handle('recurring:run-now', () => runRecurringDue())
+  ipcMain.handle('recurring:run-now', (_, ruleId?: number) => {
+    if (ruleId !== undefined && (!Number.isSafeInteger(ruleId) || ruleId <= 0)) throw new Error('周期规则 ID 无效')
+    return runRecurringDue(true, ruleId)
+  })
   ipcMain.handle('imports:preview', (_, input: ImportTransactionsInput) => getImportService().preview(input))
   ipcMain.handle('imports:run', (_, input: ImportTransactionsInput) => runImport(input))
-  ipcMain.handle('imports:history', (_, limit?: number) => getImportService().listHistory(limit))
+  ipcMain.handle('imports:history', (_, limit?: number, beforeId?: number) => getImportService().listHistory(limit, beforeId))
+  ipcMain.handle('imports:revoke', (_, id: number, expectedCount: number) => getImportService().revokeBatch(id, expectedCount))
   ipcMain.handle('notifications:get-settings', () => getNotificationService().getSettings())
   ipcMain.handle('notifications:update-settings', (_, input) => getNotificationService().updateSettings(input))
   ipcMain.handle('notifications:list', (_, limit?: number) => getNotificationService().list(limit))
@@ -57,5 +61,6 @@ export function registerFinanceIpcHandlers(dependencies: FinanceIpcDependencies)
     notifyAfterTransaction(input)
     return result
   })
+  ipcMain.handle('transactions:update', (_, id: unknown, input: unknown) => getFinanceService().updateTransaction(id, input))
   ipcMain.handle('transactions:delete', (_, id: unknown) => getFinanceService().deleteTransaction(id))
 }

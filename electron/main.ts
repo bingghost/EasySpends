@@ -1,7 +1,6 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, shell, Tray } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, shell, Tray, type WebContents } from 'electron'
 import { join } from 'node:path'
 import { openDatabase, closeDatabase } from './database/connection'
-import { runMigrations } from './database/migrations'
 import { AccountsRepository } from './database/repositories/accounts-repository'
 import { CategoriesRepository } from './database/repositories/categories-repository'
 import { TransactionsRepository } from './database/repositories/transactions-repository'
@@ -19,7 +18,7 @@ import { NotificationService } from './domain/notification-service'
 import { getDatabaseKey } from './security/key-manager'
 import { BackupService } from './services/backup-service'
 import { getKeepInTray, saveBackgroundSettings } from './services/background-settings'
-import type { ImportTransactionsInput, UpdateBackgroundSettingsInput } from './database/types'
+import type { DesktopNotificationStatus, ImportTransactionsInput, UpdateBackgroundSettingsInput } from './database/types'
 import { registerFinanceIpcHandlers } from './ipc/register-finance-handlers'
 
 let financeService: FinanceService | undefined
@@ -31,11 +30,10 @@ let recurringTimer: NodeJS.Timeout | undefined
 let mainWindow: BrowserWindow | undefined
 let tray: Tray | undefined
 let backupService: BackupService | undefined
-let databaseKey: string | undefined
-let databasePath = ''
-let keyStorage: 'macos-keychain' | 'electron-safe-storage' | 'unavailable' = 'unavailable'
 let keepInTray = true
 let isQuitting = false
+let desktopNotificationStatus: DesktopNotificationStatus = { state: 'idle' }
+let pendingDesktopNotification: Notification | undefined
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
 
 if (!hasSingleInstanceLock) {
@@ -44,16 +42,19 @@ if (!hasSingleInstanceLock) {
   app.on('second-instance', () => showMainWindow())
 }
 
+function setDesktopNotificationStatus(status: DesktopNotificationStatus) {
+  desktopNotificationStatus = status
+  if (mainWindow && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send('notifications:desktop-status-changed', status)
+  }
+}
+
 function initializeFinanceService() {
   const userDataPath = app.getPath('userData')
-  const keyResult = getDatabaseKey(userDataPath)
-  databaseKey = keyResult.key
-  keyStorage = keyResult.storage
+  const { key: databaseKey, storage: keyStorage } = getDatabaseKey(userDataPath)
   keepInTray = getKeepInTray(userDataPath)
   const connection = openDatabase(userDataPath, 'easyspends.db', databaseKey, keyStorage)
   database = connection.database
-  databasePath = connection.databasePath
-  runMigrations(database)
 
   const accounts = new AccountsRepository(database)
   const categories = new CategoriesRepository(database)
@@ -68,15 +69,34 @@ function initializeFinanceService() {
 
   notificationService = new NotificationService(notifications, budgets, {
     publish: (event) => {
-      if (Notification.isSupported()) {
-        new Notification({ title: event.title, body: event.body }).show()
+      pendingDesktopNotification = undefined
+      if (!Notification.isSupported()) {
+        setDesktopNotificationStatus({ state: 'unsupported' })
+        return
+      }
+      setDesktopNotificationStatus({ state: 'pending' })
+      try {
+        const notification = new Notification({ title: event.title, body: event.body })
+        // Keep the latest native notification alive until macOS replies.
+        pendingDesktopNotification = notification
+        const report = (status: DesktopNotificationStatus) => {
+          if (pendingDesktopNotification !== notification) return
+          pendingDesktopNotification = undefined
+          setDesktopNotificationStatus(status)
+        }
+        notification.once('show', () => report({ state: 'accepted' }))
+        notification.once('failed', (_event, reason) => report({ state: 'failed', reason }))
+        notification.show()
+      } catch (error) {
+        pendingDesktopNotification = undefined
+        setDesktopNotificationStatus({ state: 'failed', reason: error instanceof Error ? error.message : String(error) })
       }
     }
   })
   financeService = new FinanceService(database, accounts, categories, transactions, transfers, ledger, budgets, analytics)
   recurringService = new RecurringService(database, recurring, accounts, categories, transactions)
   importService = new ImportService(database, accounts, categories, transactions, imports)
-  backupService = new BackupService(userDataPath, databasePath, databaseKey, keyStorage, database)
+  backupService = new BackupService(userDataPath, connection.databasePath, databaseKey, keyStorage, database)
 }
 
 function getFinanceService() {
@@ -110,33 +130,45 @@ function notifyAfterTransaction(input: unknown) {
   }
 }
 
-function runRecurringDue() {
-  const today = new Date().toISOString().slice(0, 10)
-  const results = getRecurringService().runDue(today)
-  getNotificationService().notifyRecurring(today, results.length)
-  for (const result of results) getNotificationService().notifyBudget(result.occurred_at.slice(0, 7))
+function runRecurringDue(includeFailed = true, ruleId?: number) {
+  const { results, failed } = getRecurringService().runDue(undefined, includeFailed, ruleId)
+  const notifications = getNotificationService()
+  try { notifications.notifyRecurring(results) } catch (error) { console.warn('无法记录周期记账通知', error) }
+  for (const month of new Set(results.map((result) => result.occurred_at.slice(0, 7)))) {
+    try { notifications.notifyBudget(month) } catch (error) { console.warn('周期记账后的预算提醒失败', error) }
+  }
+  if (results.length || failed) mainWindow?.webContents.send('recurring:changed')
   return results
 }
 
 function startRecurringScheduler() {
-  runRecurringDue()
-  recurringTimer = setInterval(() => {
-    try { runRecurringDue() } catch (error) { console.error('周期记账执行失败', error) }
-  }, 60 * 1000)
+  const check = () => {
+    try { runRecurringDue(false) } catch (error) {
+      console.error('周期记账执行失败', error)
+      mainWindow?.webContents.send('recurring:changed', '周期记账检查失败，请手动重试。')
+    }
+  }
+  check()
+  recurringTimer = setInterval(check, 60 * 1000)
 }
 
 function runImport(input: ImportTransactionsInput) {
   const result = getImportService().importTransactions(input)
-  const notification = getNotificationService()
-  for (const row of result.preview.rows.filter((item) => item.status === 'ready')) {
-    notification.notifyAnomaly(row.amount_cents, row.type, row.occurred_at, `import:${input.source}:${row.external_key}`, row.note)
-    notification.notifyBudget(row.occurred_at.slice(0, 7))
+  try {
+    const notification = getNotificationService()
+    for (const row of result.preview.rows.filter((item) => item.status === 'ready')) {
+      notification.notifyAnomaly(row.amount_cents, row.type, row.occurred_at, `import:${input.source}:${row.external_key}`, row.note)
+      notification.notifyBudget(row.occurred_at.slice(0, 7))
+    }
+  } catch (error) {
+    console.error('账单已导入，发送提醒失败', error)
   }
   return result
 }
 
 function registerIpcHandlers() {
   registerFinanceIpcHandlers({ getFinanceService, getRecurringService, getImportService, getNotificationService, runRecurringDue, runImport, notifyAfterTransaction })
+  ipcMain.handle('notifications:get-desktop-status', () => desktopNotificationStatus)
   ipcMain.handle('app:open-data-folder', () => shell.openPath(app.getPath('userData')))
   ipcMain.handle('background:get-settings', () => ({
     launch_at_login: app.getLoginItemSettings().openAtLogin ? 1 : 0,
@@ -149,16 +181,27 @@ function registerIpcHandlers() {
     return saveBackgroundSettings(app.getPath('userData'), { ...input, keepInTray }, launchAtLogin)
   })
   ipcMain.handle('security:get-status', () => backupService?.getSecurityStatus())
-  ipcMain.handle('backup:choose-path', async () => {
+  const selectedBackupPaths = new WeakMap<WebContents, string>()
+  const selectedRestorePaths = new WeakMap<WebContents, string>()
+  ipcMain.handle('backup:choose-path', async ({ sender }) => {
+    selectedBackupPaths.delete(sender)
     const result = await dialog.showSaveDialog(mainWindow!, {
       title: '备份 EasySpends 数据',
       defaultPath: join(app.getPath('documents'), `easyspends-backup-${new Date().toISOString().slice(0, 10)}.esb`),
       filters: [{ name: 'EasySpends 加密备份', extensions: ['esb'] }]
     })
-    return result.canceled ? null : result.filePath
+    if (result.canceled || !result.filePath) return null
+    selectedBackupPaths.set(sender, result.filePath)
+    return result.filePath
   })
-  ipcMain.handle('backup:create', async (_, requestedPath?: string) => {
-    if (requestedPath) return backupService!.createBackup(requestedPath)
+  ipcMain.handle('backup:create', async ({ sender }, requestedPath?: string) => {
+    if (requestedPath !== undefined) {
+      const selectedPath = selectedBackupPaths.get(sender)
+      selectedBackupPaths.delete(sender)
+      if (!selectedPath || selectedPath !== requestedPath) throw new Error('请先通过系统对话框选择备份位置')
+      return backupService!.createBackup(selectedPath)
+    }
+    selectedBackupPaths.delete(sender)
     const result = await dialog.showSaveDialog(mainWindow!, {
       title: '备份 EasySpends 数据',
       defaultPath: join(app.getPath('documents'), `easyspends-backup-${new Date().toISOString().slice(0, 10)}.esb`),
@@ -167,20 +210,31 @@ function registerIpcHandlers() {
     if (result.canceled || !result.filePath) throw new Error('已取消备份')
     return backupService!.createBackup(result.filePath)
   })
-  ipcMain.handle('backup:choose-restore-path', async () => {
+  ipcMain.handle('backup:choose-restore-path', async ({ sender }) => {
+    selectedRestorePaths.delete(sender)
     const result = await dialog.showOpenDialog(mainWindow!, {
       title: '选择 EasySpends 加密备份',
       properties: ['openFile'],
       filters: [{ name: 'EasySpends 加密备份', extensions: ['esb'] }]
     })
-    return result.canceled ? null : result.filePaths[0] ?? null
+    const selectedPath = result.filePaths[0]
+    if (result.canceled || !selectedPath) return null
+    selectedRestorePaths.set(sender, selectedPath)
+    return selectedPath
   })
-  ipcMain.handle('backup:restore', async (_, requestedPath?: string) => {
-    const backupPath = requestedPath ?? (await dialog.showOpenDialog(mainWindow!, {
-      title: '选择 EasySpends 加密备份',
-      properties: ['openFile'],
-      filters: [{ name: 'EasySpends 加密备份', extensions: ['esb'] }]
-    })).filePaths[0]
+  ipcMain.handle('backup:restore', async ({ sender }, requestedPath?: string) => {
+    let backupPath = selectedRestorePaths.get(sender)
+    selectedRestorePaths.delete(sender)
+    if (requestedPath === undefined) {
+      const result = await dialog.showOpenDialog(mainWindow!, {
+        title: '选择 EasySpends 加密备份',
+        properties: ['openFile'],
+        filters: [{ name: 'EasySpends 加密备份', extensions: ['esb'] }]
+      })
+      backupPath = result.canceled ? undefined : result.filePaths[0]
+    } else if (!backupPath || backupPath !== requestedPath) {
+      throw new Error('请先通过系统对话框选择要恢复的备份')
+    }
     if (!backupPath) throw new Error('已取消恢复')
     const confirm = await dialog.showMessageBox(mainWindow!, {
       type: 'warning',
@@ -192,25 +246,15 @@ function registerIpcHandlers() {
       detail: '恢复前会保留一份 easyspends-pre-restore 保护副本，当前窗口会短暂刷新。'
     })
     if (confirm.response !== 0) throw new Error('已取消恢复')
-    const timer = recurringTimer
-    if (timer) clearInterval(timer)
-    recurringTimer = undefined
-    closeDatabase(database)
-    database = undefined
-    financeService = undefined
-    recurringService = undefined
-    importService = undefined
-    notificationService = undefined
-    backupService = undefined
     try {
-      const result = new BackupService(app.getPath('userData'), databasePath, databaseKey!, keyStorage).restoreBackup(backupPath)
-      initializeFinanceService()
-      startRecurringScheduler()
-      return result
-    } catch (error) {
-      initializeFinanceService()
-      startRecurringScheduler()
-      throw error
+      return backupService!.restoreBackup(backupPath)
+    } finally {
+      if (database && !database.open) {
+        if (recurringTimer) clearInterval(recurringTimer)
+        recurringTimer = undefined
+        initializeFinanceService()
+        startRecurringScheduler()
+      }
     }
   })
 }
@@ -261,7 +305,7 @@ function createWindow(hidden = false) {
     trafficLightPosition: { x: 18, y: 18 },
     backgroundColor: '#F7F8FA',
     webPreferences: {
-      preload: join(__dirname, '../preload/preload.js'),
+      preload: join(__dirname, '../preload/preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false

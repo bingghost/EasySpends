@@ -19,7 +19,11 @@ export default defineConfig({
     build: {
       rollupOptions: {
         input: resolve('electron/preload.ts'),
-        external: ['electron']
+        external: ['electron'],
+        output: {
+          format: 'cjs',
+          entryFileNames: '[name].cjs'
+        }
       }
     }
   },
@@ -35,6 +39,30 @@ export default defineConfig({
         '@': resolve('src')
       }
     },
-    plugins: [react()]
+    plugins: [
+      react(),
+      {
+        name: 'production-content-security-policy',
+        apply: 'build',
+        transformIndexHtml: () => [{
+          tag: 'meta',
+          attrs: {
+            'http-equiv': 'Content-Security-Policy',
+            content: [
+              "default-src 'self'",
+              "script-src 'self'",
+              "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+              "font-src 'self' https://fonts.gstatic.com",
+              "img-src 'self' data:",
+              "connect-src 'none'",
+              "object-src 'none'",
+              "base-uri 'none'",
+              "form-action 'none'"
+            ].join('; ')
+          },
+          injectTo: 'head-prepend'
+        }]
+      }
+    ]
   }
 })
