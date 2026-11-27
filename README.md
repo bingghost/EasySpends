@@ -10,7 +10,7 @@ EasySpends 是一个 **macOS 优先、Electron 驱动、本地优先**的个人�
 
 首版的目标是当前验收 Mac 的原生架构 Apple Silicon（`arm64`）。在终端运行 `uname -m` 可以确认本机架构。Intel Mac 和通用二进制包尚未验收。
 
-1. 在首版验收记录的打包小节查找最终 DMG、ZIP 的路径、版本和 SHA-256。从源码自己构建时，先在仓库根目录运行 `pnpm install`，再运行 `pnpm dist:mac`。构建成功后，在项目根目录的 `dist/` 找到 `EasySpends-*.dmg` 和 `EasySpends-*.zip`。
+1. 在首版验收记录的打包小节查找最终 DMG、ZIP 的路径、版本和 SHA-256。从源码构建时，在仓库根目录运行 `./build.sh`。构建成功后，在 `dist/` 找到 `EasySpends-*.dmg` 和 `EasySpends-*.zip`。
 2. 双击 DMG，在 Finder 里把 `EasySpends.app` 拖到「应用程序」。也可以解压 ZIP，再把解压出的 `EasySpends.app` 移到「应用程序」。
 3. 从 Finder 的「应用程序」打开 EasySpends，进入「总览」。第一次打开新账本时可以看到初始账户和分类，流水为空。系统若提示访问钥匙串，请在本机核对请求后决定是否允许。 [首版验收记录](docs/first-release-acceptance.md#g08-macos-package--macos-安装包)
 
@@ -43,48 +43,27 @@ EasySpends 是一个 **macOS 优先、Electron 驱动、本地优先**的个人�
 
 ## 技术栈
 
-| 层次 | 技术 |
-|---|---|
-| 桌面容器 | Electron |
-| 构建 | electron-vite、Vite、TypeScript |
-| UI | React、Lucide React、CSS |
-| 本地数据 | SQLite、better-sqlite3-multiple-ciphers、WAL |
+| 层次   | 技术                                                 |
+| ---- | -------------------------------------------------- |
+| 桌面容器 | Electron                                           |
+| 构建   | electron-vite、Vite、TypeScript                      |
+| UI   | React、Lucide React、CSS                             |
+| 本地数据 | SQLite、better-sqlite3-multiple-ciphers、WAL         |
 | 安全边界 | contextIsolation、nodeIntegration=false、预加载 IPC API |
-| 打包 | electron-builder，目标为 macOS DMG/ZIP |
+| 打包   | electron-builder，目标为 macOS DMG/ZIP                 |
 
 ## 开发命令
 
-首次安装依赖：
+| 命令 | 用途 |
+| --- | --- |
+| `./start.sh` | 启动开发版，监听主进程和 preload 文件变化并生成 source map。 |
+| `./build.sh` | 生成 macOS Release DMG 和 ZIP，输出到 `dist/`。 |
+| `./install.sh` | 构建 Release，安装到 `/Applications/EasySpends.app`，打开应用，再清理项目构建产物。 |
+| `./clean.sh` | 删除 `out/`、`dist/` 和项目根目录的 `.vite/`。 |
 
-```bash
-pnpm install
-```
+需要在 macOS 上安装 pnpm。开发和构建脚本会在依赖缺失时安装依赖。安装需要有 `/Applications` 的写入权限。清理会保留 `node_modules/`、项目源码和本机账本。
 
-启动开发模式：
-
-```bash
-pnpm dev
-```
-
-执行类型检查：
-
-```bash
-pnpm exec tsc --noEmit
-```
-
-构建生产文件：
-
-```bash
-pnpm build
-```
-
-构建 macOS 安装包：
-
-```bash
-pnpm dist:mac
-```
-
-`pnpm dist:mac` 在 macOS 上执行。安装产物、架构和分发要求见上面的安装步骤。
+只跑类型检查用 `pnpm exec tsc --noEmit`，只生成生产代码用 `pnpm build`。
 
 ## 目录结构
 
@@ -121,7 +100,6 @@ pnpm dist:mac
 ## 后续开发建议
 
 退款、拆分交易、复式记账迁移、跨 Mac 密钥迁移、外部同步、通用字段映射和对外签名公证留待后续版本。下一阶段也可继续补充后台任务健康状态和更细粒度的异常规则。数据模型已经为 `Posting`、预算周期、汇率、附件和审计事件预留扩展方向。
-
 
 ## macOS 后台运行与数据安全
 
